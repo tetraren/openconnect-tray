@@ -1,0 +1,63 @@
+[package]
+name = "openconnect-tray"
+version = "0.9.0"
+description = "Lightweight portable Windows GUI & tray client for OpenConnect CLI"
+authors = ["openconnect-tray contributors"]
+repository = "https://github.com/tetraren/openconnect-tray"
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "openconnect_tray_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "openconnect-tray"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+thiserror = "2"
+regex = "1"
+encoding_rs = "0.8"
+portable-pty = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+x509-parser = "0.16"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+p12-keystore = "0.2"
+zeroize = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,24 @@
+# Dependencies & intermediate builds
+node_modules/
+build/
+src-tauri/target/
+
+# Portable build output (keep dist/ folder tracked via .gitkeep)
+dist/*
+!dist/.gitkeep
+release-artifacts/
+
+# Local runtime portable data & secrets (never commit certs or profiles)
+profiles/
+cli/
+config.json
+*.pfx
+*.p12
+*.key
+*.pem
+*.crt
+
+# OS & logs
+*.log
+.DS_Store
+Thumbs.db
