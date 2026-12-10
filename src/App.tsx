@@ -14,6 +14,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api } from "./api";
+import { ActionWaitModal } from "./components/ActionWaitModal";
 import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { DownloadCliModal } from "./components/DownloadCliModal";
 import { MfaModal } from "./components/MfaModal";
@@ -64,9 +65,11 @@ export default function App() {
     lastError: null,
     commandPreview: null,
     statusDetail: null,
+    awaitingConfirmation: false,
   });
   const [logs, setLogs] = useState<LogEvent[]>(INITIAL_LOGS);
   const [mfaPrompt, setMfaPrompt] = useState<MfaPromptEvent | null>(null);
+  const [waitModalDismissed, setWaitModalDismissed] = useState(false);
 
   const [showConsole, setShowConsole] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -166,6 +169,12 @@ export default function App() {
   }, [refreshData]);
 
   useEffect(() => {
+    if (!snapshot.awaitingConfirmation) {
+      setWaitModalDismissed(false);
+    }
+  }, [snapshot.awaitingConfirmation]);
+
+  useEffect(() => {
     if (snapshot.status !== "connected") return;
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
@@ -181,6 +190,14 @@ export default function App() {
     () => profiles.find((p) => p.profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
   );
+
+  const connectingProfileName = useMemo(() => {
+    if (snapshot.profileId) {
+      const found = profiles.find((p) => p.profile.id === snapshot.profileId);
+      if (found) return found.profile.name;
+    }
+    return activeSummary?.profile.name ?? null;
+  }, [profiles, snapshot.profileId, activeSummary]);
 
   const isBusy =
     snapshot.status === "connecting" ||
@@ -707,6 +724,15 @@ export default function App() {
           prompt={mfaPrompt}
           onSubmit={handleSubmitMfa}
           onCancel={handleCancelMfa}
+        />
+      )}
+
+      {snapshot.awaitingConfirmation && !mfaPrompt && !waitModalDismissed && (
+        <ActionWaitModal
+          profileName={connectingProfileName}
+          detail={snapshot.statusDetail}
+          onCancel={handleCancelMfa}
+          onDismiss={() => setWaitModalDismissed(true)}
         />
       )}
 

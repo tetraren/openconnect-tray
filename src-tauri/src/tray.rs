@@ -105,37 +105,84 @@ fn is_active_vpn_status(status: ConnectionStatus) -> bool {
     )
 }
 
-fn status_tooltip(status: ConnectionStatus) -> &'static str {
-    match status {
-        ConnectionStatus::Disconnected => "OpenConnect Tray — Отключено",
-        ConnectionStatus::Connecting => "OpenConnect Tray — Подключение...",
-        ConnectionStatus::WaitingMfa => "OpenConnect Tray — Требуется MFA",
-        ConnectionStatus::Connected => "OpenConnect Tray — Подключено",
-        ConnectionStatus::Disconnecting => "OpenConnect Tray — Отключение...",
-        ConnectionStatus::Error => "OpenConnect Tray — Ошибка подключения",
-    }
+fn status_tooltip(
+    status: ConnectionStatus,
+    profile_name: Option<&str>,
+    awaiting_confirmation: bool,
+) -> String {
+    let prefix = match status {
+        ConnectionStatus::Disconnected => "OpenConnect Tray",
+        _ => profile_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OpenConnect Tray"),
+    };
+
+    let state = match status {
+        ConnectionStatus::Disconnected => "Отключено",
+        ConnectionStatus::Connecting if awaiting_confirmation => "Ожидание подтверждения...",
+        ConnectionStatus::Connecting => "Подключение...",
+        ConnectionStatus::WaitingMfa => "Требуется MFA",
+        ConnectionStatus::Connected => "Подключено",
+        ConnectionStatus::Disconnecting => "Отключение...",
+        ConnectionStatus::Error => "Ошибка подключения",
+    };
+
+    format!("{} — {}", prefix, state)
+}
+
+fn load_profiles_for_tray() -> Vec<crate::models::Profile> {
+    storage::portable_root()
+        .ok()
+        .and_then(|root| storage::list_profiles(&root).ok())
+        .unwrap_or_default()
+}
+
+fn find_profile_name<'a>(
+    profiles: &'a [crate::models::Profile],
+    profile_id: Option<&str>,
+) -> Option<&'a str> {
+    let id = profile_id?;
+    profiles
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.name.as_str())
 }
 
 pub fn build_tray_menu(
     app: &AppHandle,
     status: ConnectionStatus,
     connected_profile_id: Option<&str>,
+    awaiting_confirmation: bool,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let profiles = load_profiles_for_tray();
+    build_tray_menu_with_profiles(
+        app,
+        status,
+        connected_profile_id,
+        awaiting_confirmation,
+        &profiles,
+    )
+}
+
+fn build_tray_menu_with_profiles(
+    app: &AppHandle,
+    status: ConnectionStatus,
+    connected_profile_id: Option<&str>,
+    awaiting_confirmation: bool,
+    profiles: &[crate::models::Profile],
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
+    let profile_name = find_profile_name(profiles, connected_profile_id);
+    let status_text = status_tooltip(status, profile_name, awaiting_confirmation);
 
-    let status_item =
-        MenuItem::with_id(app, "tray_status", status_tooltip(status), false, None::<&str>)?;
+    let status_item = MenuItem::with_id(app, "tray_status", status_text, false, None::<&str>)?;
     menu.append(&status_item)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
     // List all profiles with colored status dots (green = connected, amber = connecting, red = disconnected)
-    let profiles = storage::portable_root()
-        .ok()
-        .and_then(|root| storage::list_profiles(&root).ok())
-        .unwrap_or_default();
-
     if !profiles.is_empty() {
-        for profile in &profiles {
+        for profile in profiles {
             let is_this_profile = connected_profile_id == Some(profile.id.as_str());
             let (r, g, b) = if is_this_profile && status == ConnectionStatus::Connected {
                 (34, 197, 94) // green
@@ -180,11 +227,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         32,
         32,
     );
-    let menu = build_tray_menu(app, ConnectionStatus::Disconnected, None)?;
+    let menu = build_tray_menu(app, ConnectionStatus::Disconnected, None, false)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip(status_tooltip(ConnectionStatus::Disconnected))
+        .tooltip(status_tooltip(ConnectionStatus::Disconnected, None, false))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -196,11 +243,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) {
+                    if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
-                        let _ = win.show();
                         let _ = win.unminimize();
+                        let _ = win.show();
                         let _ = win.set_focus();
                     }
                 }
@@ -252,8 +299,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             match id {
                 "tray_open" => {
                     if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.show();
                         let _ = win.unminimize();
+                        let _ = win.show();
                         let _ = win.set_focus();
                     }
                 }
@@ -285,12 +332,23 @@ pub fn update_tray_status(
     app: &AppHandle,
     status: ConnectionStatus,
     connected_profile_id: Option<&str>,
+    awaiting_confirmation: bool,
 ) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let profiles = load_profiles_for_tray();
+        let profile_name = find_profile_name(&profiles, connected_profile_id);
+        let tooltip = status_tooltip(status, profile_name, awaiting_confirmation);
+
         let icon = Image::new_owned(render_status_shield_rgba(status), 32, 32);
         let _ = tray.set_icon(Some(icon));
-        let _ = tray.set_tooltip(Some(status_tooltip(status)));
-        if let Ok(menu) = build_tray_menu(app, status, connected_profile_id) {
+        let _ = tray.set_tooltip(Some(tooltip));
+        if let Ok(menu) = build_tray_menu_with_profiles(
+            app,
+            status,
+            connected_profile_id,
+            awaiting_confirmation,
+            &profiles,
+        ) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -299,5 +357,47 @@ pub fn update_tray_status(
 pub fn refresh_tray(app: &AppHandle) {
     let engine = app.state::<VpnEngine>();
     let snap = engine.snapshot();
-    update_tray_status(app, snap.status, snap.profile_id.as_deref());
+    update_tray_status(
+        app,
+        snap.status,
+        snap.profile_id.as_deref(),
+        snap.awaiting_confirmation,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_uses_profile_name_when_active_or_connected() {
+        assert_eq!(
+            status_tooltip(ConnectionStatus::Connected, Some("Корп VPN"), false),
+            "Корп VPN — Подключено"
+        );
+        assert_eq!(
+            status_tooltip(ConnectionStatus::Connecting, Some("Корп VPN"), true),
+            "Корп VPN — Ожидание подтверждения..."
+        );
+        assert_eq!(
+            status_tooltip(ConnectionStatus::WaitingMfa, Some("Корп VPN"), false),
+            "Корп VPN — Требуется MFA"
+        );
+    }
+
+    #[test]
+    fn tooltip_falls_back_to_app_name_when_disconnected_or_unnamed() {
+        assert_eq!(
+            status_tooltip(ConnectionStatus::Disconnected, Some("Корп VPN"), false),
+            "OpenConnect Tray — Отключено"
+        );
+        assert_eq!(
+            status_tooltip(ConnectionStatus::Connected, None, false),
+            "OpenConnect Tray — Подключено"
+        );
+        assert_eq!(
+            status_tooltip(ConnectionStatus::Connected, Some("   "), false),
+            "OpenConnect Tray — Подключено"
+        );
+    }
 }
