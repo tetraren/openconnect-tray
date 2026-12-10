@@ -43,6 +43,41 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
     return filtered;
   }, [hasChoices, prompt.contextLines, prompt.choices]);
 
+  const modalTitle = useMemo(() => {
+    if (hasChoices) return "Выбор способа аутентификации";
+    const lower = prompt.promptLabel.toLowerCase();
+    if (lower.includes("enter 'yes'")) return "Подтверждение сертификата сервера";
+    if (lower.includes("username") || lower.includes("login") || lower.includes("логин")) {
+      return "Ввод имени пользователя";
+    }
+    if (
+      lower.includes("pass phrase") ||
+      lower.includes("passphrase") ||
+      lower.includes("password") ||
+      lower.includes("пароль")
+    ) {
+      return "Ввод пароля";
+    }
+    return "Ввод кода подтверждения";
+  }, [hasChoices, prompt.promptLabel]);
+
+  const inputPlaceholder = useMemo(() => {
+    const lower = prompt.promptLabel.toLowerCase();
+    if (lower.includes("enter 'yes'")) return "Введите yes";
+    if (lower.includes("username") || lower.includes("login") || lower.includes("логин")) {
+      return "Введите логин";
+    }
+    if (
+      lower.includes("pass phrase") ||
+      lower.includes("passphrase") ||
+      lower.includes("password") ||
+      lower.includes("пароль")
+    ) {
+      return "Введите пароль";
+    }
+    return "Введите код / PIN";
+  }, [prompt.promptLabel]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (hasChoices) {
@@ -60,9 +95,7 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
         <div className="modal-header">
           <div className="modal-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <KeyRound size={16} color="#fbbf24" />
-            <span>
-              {hasChoices ? "Выбор фактора аутентификации" : "Ввод кода подтверждения"}
-            </span>
+            <span>{modalTitle}</span>
           </div>
         </div>
 
@@ -114,7 +147,7 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
                     ref={inputRef}
                     className="input"
                     type={showSecret ? "text" : "password"}
-                    placeholder="Введите код / PIN"
+                    placeholder={inputPlaceholder}
                     value={value}
                     onChange={(e) => setValue(e.target.value)}
                   />

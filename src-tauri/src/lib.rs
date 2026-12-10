@@ -311,8 +311,8 @@ pub fn run() {
             tray::setup_tray(app.handle())?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
                 let cfg = storage::load_config(&root).unwrap_or_default();
                 if cfg.minimize_to_tray_on_close {
@@ -324,6 +324,16 @@ pub fn run() {
                     let _ = engine.disconnect(app, &root);
                 }
             }
+            WindowEvent::Resized(_) => {
+                if window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(true) {
+                    let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
+                    let cfg = storage::load_config(&root).unwrap_or_default();
+                    if cfg.minimize_to_tray_on_close {
+                        let _ = window.hide();
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_portable_root,

@@ -6,11 +6,12 @@ fn main() {
         } else {
             "asInvoker"
         };
+        let pkg_ver = env!("CARGO_PKG_VERSION");
         let manifest = format!(
             r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="0.9.0.0"
+    version="{pkg_ver}.0"
     processorArchitecture="*"
     name="openconnect-tray"
     type="win32"

@@ -176,6 +176,8 @@ pub struct ConnectionSnapshot {
     pub last_error: Option<String>,
     pub command_preview: Option<String>,
     pub status_detail: Option<String>,
+    #[serde(default)]
+    pub awaiting_confirmation: bool,
 }
 
 impl Default for ConnectionSnapshot {
@@ -188,6 +190,7 @@ impl Default for ConnectionSnapshot {
             last_error: None,
             command_preview: None,
             status_detail: None,
+            awaiting_confirmation: false,
         }
     }
 }

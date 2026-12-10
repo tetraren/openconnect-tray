@@ -88,6 +88,7 @@ export interface ConnectionSnapshot {
   lastError: string | null;
   commandPreview: string | null;
   statusDetail: string | null;
+  awaitingConfirmation: boolean;
 }
 
 export interface MfaChoice {

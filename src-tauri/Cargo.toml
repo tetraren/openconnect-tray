@@ -1,6 +1,6 @@
 [package]
 name = "openconnect-tray"
-version = "0.9.0"
+version = "0.9.1"
 description = "Lightweight portable Windows GUI & tray client for OpenConnect CLI"
 authors = ["openconnect-tray contributors"]
 repository = "https://github.com/tetraren/openconnect-tray"

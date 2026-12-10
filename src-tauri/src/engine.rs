@@ -151,7 +151,12 @@ impl VpnEngine {
             guard.clone()
         };
         let _ = app.emit("vpn-status", &snap);
-        tray::update_tray_status(app, snap.status, snap.profile_id.as_deref());
+        tray::update_tray_status(
+            app,
+            snap.status,
+            snap.profile_id.as_deref(),
+            snap.awaiting_confirmation,
+        );
     }
 
     pub fn check_openconnect(&self, root: &Path, path_override: Option<&str>) -> OpenConnectCheckResult {
@@ -451,6 +456,7 @@ WScript.Quit(exec.ExitCode);
             s.last_error = None;
             s.command_preview = Some(command_preview.clone());
             s.status_detail = None;
+            s.awaiting_confirmation = false;
         });
 
         Self::emit_log(&app, "info", format!("Запуск: {}", command_preview));
@@ -551,6 +557,7 @@ WScript.Quit(exec.ExitCode);
                 s.status = ConnectionStatus::Connecting;
             }
             s.status_detail = detail;
+            s.awaiting_confirmation = false;
         });
         Ok(())
     }
@@ -587,6 +594,7 @@ WScript.Quit(exec.ExitCode);
             self.update_snapshot(app, |s| {
                 s.status = ConnectionStatus::Disconnecting;
                 s.status_detail = None;
+                s.awaiting_confirmation = false;
             });
             Self::emit_log(
                 app,
@@ -654,6 +662,7 @@ WScript.Quit(exec.ExitCode);
                 s.connected_at_ms = None;
                 s.last_error = None;
                 s.status_detail = None;
+                s.awaiting_confirmation = false;
             });
         }
 
@@ -700,6 +709,7 @@ fn run_pty_loop(
     let mut was_stopping_flag = false;
     let mut pending_post_since: Option<Instant> = None;
     let mut push_wait_notified = false;
+    let mut auto_shown_from: Option<PriorWindowState> = None;
 
     let process_chunk = |bytes: &[u8],
                          detector: &mut PromptDetector,
@@ -710,6 +720,7 @@ fn run_pty_loop(
                          auto_sent_mfa_choice: &mut bool,
                          pending_post_since: &mut Option<Instant>,
                          push_wait_notified: &mut bool,
+                         auto_shown_from: &mut Option<PriorWindowState>,
                          allow_prompts: bool| {
         let decoded = decode_console_bytes(bytes);
         let clean = strip_ansi(&decoded);
@@ -724,14 +735,33 @@ fn run_pty_loop(
 
             let trimmed = line.trim();
             if trimmed.starts_with("POST https://") || trimmed.starts_with("POST http://") {
+                let was_notified = *push_wait_notified;
                 *pending_post_since = Some(Instant::now());
                 *push_wait_notified = false;
+                if was_notified {
+                    update_snap_direct(&app, &snapshot_ref, |s| {
+                        s.awaiting_confirmation = false;
+                        if s.status == ConnectionStatus::Connecting {
+                            s.status_detail = None;
+                        }
+                    });
+                }
             } else if trimmed.starts_with("Got HTTP response:")
+                || trimmed.starts_with("Got CONNECT response:")
                 || trimmed.starts_with("HTTP/")
                 || is_tunnel_connected_line(trimmed)
             {
+                let was_notified = *push_wait_notified;
                 *pending_post_since = None;
                 *push_wait_notified = false;
+                if was_notified && !is_tunnel_connected_line(trimmed) {
+                    update_snap_direct(&app, &snapshot_ref, |s| {
+                        s.awaiting_confirmation = false;
+                        if s.status == ConnectionStatus::Connecting {
+                            s.status_detail = None;
+                        }
+                    });
+                }
             }
 
             if let Some(ip) = extract_vpn_ip_from_line(&line) {
@@ -746,15 +776,24 @@ fn run_pty_loop(
                     s.status = ConnectionStatus::Error;
                     s.last_error = Some(trimmed.to_string());
                     s.status_detail = None;
+                    s.awaiting_confirmation = false;
                 });
             } else if is_tunnel_connected_line(&line) {
+                let mut became_connected = false;
                 update_snap_direct(&app, &snapshot_ref, |s| {
                     if s.status != ConnectionStatus::Connected && s.status != ConnectionStatus::Error {
                         s.status = ConnectionStatus::Connected;
                         s.connected_at_ms = Some(chrono::Utc::now().timestamp_millis());
                         s.status_detail = None;
+                        s.awaiting_confirmation = false;
+                        became_connected = true;
                     }
                 });
+                if became_connected {
+                    if let Some(prior) = auto_shown_from.take() {
+                        restore_main_window_state(&app, prior);
+                    }
+                }
             }
         }
 
@@ -774,6 +813,7 @@ fn run_pty_loop(
                     detector,
                     &snapshot_ref,
                     &active_ref,
+                    auto_shown_from,
                     prompt,
                 );
             }
@@ -819,6 +859,7 @@ fn run_pty_loop(
                         &mut auto_sent_mfa_choice,
                         &mut pending_post_since,
                         &mut push_wait_notified,
+                        &mut auto_shown_from,
                         false,
                     ),
                     Err(_) => break,
@@ -839,6 +880,7 @@ fn run_pty_loop(
                     &mut auto_sent_mfa_choice,
                     &mut pending_post_since,
                     &mut push_wait_notified,
+                    &mut auto_shown_from,
                     !was_stopping_flag,
                 );
             }
@@ -859,6 +901,7 @@ fn run_pty_loop(
                             &mut detector,
                             &snapshot_ref,
                             &active_ref,
+                            &mut auto_shown_from,
                             prompt,
                         );
                     } else {
@@ -888,8 +931,10 @@ fn run_pty_loop(
                                         s.status_detail = Some(
                                             "Ожидание подтверждения в аутентификаторе...".to_string(),
                                         );
+                                        s.awaiting_confirmation = true;
                                     }
                                 });
+                                bring_main_window_to_front(&app, &mut auto_shown_from);
                             }
                         }
                     }
@@ -933,6 +978,7 @@ fn run_pty_loop(
             s.connected_at_ms = None;
             s.last_error = None;
             s.status_detail = None;
+            s.awaiting_confirmation = false;
         });
     } else {
         let msg = last_error_line.unwrap_or_else(|| {
@@ -948,10 +994,18 @@ fn run_pty_loop(
             s.connected_at_ms = None;
             s.last_error = Some(msg);
             s.status_detail = None;
+            s.awaiting_confirmation = false;
         });
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorWindowState {
+    Hidden,
+    Minimized,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_detected_prompt(
     app: &AppHandle,
     profile: &Profile,
@@ -964,6 +1018,7 @@ fn handle_detected_prompt(
     detector: &mut PromptDetector,
     snapshot_ref: &Arc<Mutex<ConnectionSnapshot>>,
     active_ref: &Arc<Mutex<Option<ActivePty>>>,
+    auto_shown_from: &mut Option<PriorWindowState>,
     prompt: crate::mfa_parser::DetectedPrompt,
 ) {
     // 1. Try automatic submission of saved MFA choice (once per connection attempt)
@@ -998,6 +1053,7 @@ fn handle_detected_prompt(
                 update_snap_direct(app, snapshot_ref, |s| {
                     s.status = ConnectionStatus::Connecting;
                     s.status_detail = Some("Ожидание ответа сервера...".to_string());
+                    s.awaiting_confirmation = false;
                 });
                 return;
             }
@@ -1027,6 +1083,15 @@ fn handle_detected_prompt(
             let _ = active.writer.write_all(format!("{}\r\n", val).as_bytes());
             let _ = active.writer.flush();
             detector.clear_pending_after_input();
+            drop(guard);
+            if snapshot_ref.lock().unwrap().awaiting_confirmation {
+                update_snap_direct(app, snapshot_ref, |s| {
+                    s.awaiting_confirmation = false;
+                    if s.status == ConnectionStatus::Connecting {
+                        s.status_detail = None;
+                    }
+                });
+            }
             VpnEngine::emit_log(app, "info", log_msg);
             return;
         }
@@ -1046,6 +1111,7 @@ fn handle_detected_prompt(
     update_snap_direct(app, snapshot_ref, |s| {
         s.status = ConnectionStatus::WaitingMfa;
         s.status_detail = None;
+        s.awaiting_confirmation = false;
     });
 
     VpnEngine::emit_log(
@@ -1056,10 +1122,38 @@ fn handle_detected_prompt(
     let _ = app.emit("mfa-prompt", &prompt.event);
 
     // Bring window to front if hidden in tray so the user never misses an MFA challenge
+    bring_main_window_to_front(app, auto_shown_from);
+}
+
+fn bring_main_window_to_front(app: &AppHandle, auto_shown_from: &mut Option<PriorWindowState>) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
+        if auto_shown_from.is_none() {
+            let visible = win.is_visible().unwrap_or(true);
+            let minimized = win.is_minimized().unwrap_or(false);
+            if !visible {
+                *auto_shown_from = Some(PriorWindowState::Hidden);
+            } else if minimized {
+                *auto_shown_from = Some(PriorWindowState::Minimized);
+            }
+        }
         let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_always_on_top(true);
         let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
+    }
+}
+
+fn restore_main_window_state(app: &AppHandle, prior: PriorWindowState) {
+    if let Some(win) = app.get_webview_window("main") {
+        match prior {
+            PriorWindowState::Hidden => {
+                let _ = win.hide();
+            }
+            PriorWindowState::Minimized => {
+                let _ = win.minimize();
+            }
+        }
     }
 }
 
@@ -1074,7 +1168,12 @@ fn update_snap_direct(
         guard.clone()
     };
     let _ = app.emit("vpn-status", &snap);
-    tray::update_tray_status(app, snap.status, snap.profile_id.as_deref());
+    tray::update_tray_status(
+        app,
+        snap.status,
+        snap.profile_id.as_deref(),
+        snap.awaiting_confirmation,
+    );
 }
 
 fn decode_console_bytes(bytes: &[u8]) -> String {
