@@ -1,6 +1,7 @@
 use crate::engine::VpnEngine;
 use crate::models::ConnectionStatus;
 use crate::storage;
+use crate::window_manager::WindowManager;
 use tauri::image::Image;
 use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -242,15 +243,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
-                        let _ = win.hide();
-                    } else {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
+                app.state::<WindowManager>().toggle_user(app);
             }
         })
         .on_menu_event(|app, event| {
@@ -291,6 +284,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                             "error",
                             format!("Ошибка подключения: {}", e),
                         );
+                        app_clone.state::<WindowManager>().show_user(&app_clone);
                     }
                 });
                 return;
@@ -298,11 +292,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
             match id {
                 "tray_open" => {
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
+                    app.state::<WindowManager>().show_user(app);
                 }
                 "tray_disconnect" => {
                     let app_clone = app.clone();
@@ -314,6 +304,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 "tray_quit" => {
+                    app.state::<WindowManager>().begin_shutdown();
                     let engine = app.state::<VpnEngine>();
                     if let Ok(root) = storage::portable_root() {
                         let _ = engine.disconnect(app, &root);

@@ -4,18 +4,21 @@ use crate::mfa_parser::{
     extract_vpn_ip_from_line, is_tunnel_connected_line, strip_ansi, PromptDetector, PromptKind,
 };
 use crate::models::{
-    ClientCertMode, ConnectionSnapshot, ConnectionStatus, LogEvent, MfaChoice,
-    OpenConnectCheckResult, Profile,
+    ClientCertMode, ConnectionSnapshot, ConnectionStatus, LogEvent, MfaPromptEvent,
+    OpenConnectCheckResult, Profile, UiSnapshot,
 };
 use crate::storage;
 use crate::tray;
 use crate::vpnc_script;
+use crate::window_manager::WindowManager;
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -69,18 +72,66 @@ impl Drop for TempSessionDir {
     }
 }
 
+const MAX_LOG_RING: usize = 600;
+
 struct ActivePty {
     writer: Box<dyn Write + Send>,
     _master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
-    pending_prompt_id: Option<String>,
-    pending_choices: Vec<MfaChoice>,
+    attempt_id: u64,
     stopping: bool,
+}
+
+struct LogBuffer {
+    next_seq: u64,
+    entries: VecDeque<LogEvent>,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        let mut buf = Self {
+            next_seq: 0,
+            entries: VecDeque::with_capacity(MAX_LOG_RING),
+        };
+        buf.push("", "info", "Ready.".to_string());
+        buf.push("", "info", "VPN engine: OpenConnect CLI".to_string());
+        buf.push("", "info", "Waiting for connection...".to_string());
+        buf
+    }
+
+    fn push(&mut self, timestamp: &str, level: &str, message: String) -> LogEvent {
+        self.next_seq += 1;
+        let ev = LogEvent {
+            seq: self.next_seq,
+            timestamp: timestamp.to_string(),
+            level: level.to_string(),
+            message,
+        };
+        if self.entries.len() >= MAX_LOG_RING {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ev.clone());
+        ev
+    }
+
+    /// Clears buffered UI logs while preserving monotonic `next_seq` so late events
+    /// with older sequence numbers can never resurrect cleared lines.
+    fn clear(&mut self) -> u64 {
+        self.entries.clear();
+        self.next_seq
+    }
+
+    fn snapshot(&self) -> (u64, Vec<LogEvent>) {
+        (self.next_seq, self.entries.iter().cloned().collect())
+    }
 }
 
 pub struct VpnEngine {
     snapshot: Arc<Mutex<ConnectionSnapshot>>,
+    pending_prompt: Arc<Mutex<Option<MfaPromptEvent>>>,
     active: Arc<Mutex<Option<ActivePty>>>,
+    logs: Mutex<LogBuffer>,
+    attempt_counter: AtomicU64,
 }
 
 static LOG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
@@ -89,7 +140,10 @@ impl VpnEngine {
     pub fn new() -> Self {
         Self {
             snapshot: Arc::new(Mutex::new(ConnectionSnapshot::default())),
+            pending_prompt: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(None)),
+            logs: Mutex::new(LogBuffer::new()),
+            attempt_counter: AtomicU64::new(0),
         }
     }
 
@@ -122,6 +176,44 @@ impl VpnEngine {
         self.snapshot.lock().unwrap().clone()
     }
 
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        let connection = self.snapshot.lock().unwrap().clone();
+        let pending_prompt = self.pending_prompt.lock().unwrap().clone();
+        let (last_log_seq, logs) = self.logs.lock().unwrap().snapshot();
+        UiSnapshot {
+            last_log_seq,
+            connection,
+            pending_prompt,
+            logs,
+        }
+    }
+
+    pub fn has_active_auth(&self) -> bool {
+        let snap = self.snapshot.lock().unwrap();
+        let has_prompt = self.pending_prompt.lock().unwrap().is_some();
+        snap.status == ConnectionStatus::WaitingMfa || snap.awaiting_confirmation || has_prompt
+    }
+
+    pub fn is_auth_active_for(&self, attempt_id: u64) -> bool {
+        let snap = self.snapshot.lock().unwrap();
+        if snap.attempt_id != attempt_id {
+            return false;
+        }
+        let has_prompt = self.pending_prompt.lock().unwrap().is_some();
+        snap.status == ConnectionStatus::WaitingMfa || snap.awaiting_confirmation || has_prompt
+    }
+
+    pub fn is_error_for(&self, attempt_id: u64) -> bool {
+        let snap = self.snapshot.lock().unwrap();
+        snap.attempt_id == attempt_id && snap.status == ConnectionStatus::Error
+    }
+
+    pub fn clear_logs(&self, app: &AppHandle) -> u64 {
+        let cleared_seq = self.logs.lock().unwrap().clear();
+        let _ = app.emit("vpn-logs-cleared", cleared_seq);
+        cleared_seq
+    }
+
     pub fn emit_log(app: &AppHandle, level: &str, message: impl Into<String>) {
         let ts = chrono::Local::now().format("%H:%M:%S").to_string();
         let msg = message.into();
@@ -136,10 +228,15 @@ impl VpnEngine {
             }
         }
 
-        let ev = LogEvent {
-            timestamp: ts,
-            level: level.to_string(),
-            message: msg,
+        let ev = if let Some(engine) = app.try_state::<VpnEngine>() {
+            engine.logs.lock().unwrap().push(&ts, level, msg)
+        } else {
+            LogEvent {
+                seq: 0,
+                timestamp: ts,
+                level: level.to_string(),
+                message: msg,
+            }
         };
         let _ = app.emit("vpn-log", ev);
     }
@@ -436,17 +533,20 @@ WScript.Quit(exec.ExitCode);
             .take_writer()
             .map_err(|e| anyhow!("ConPTY writer error: {}", e))?;
 
+        let attempt_id = self.attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
+
         {
             let mut active_guard = self.active.lock().unwrap();
             *active_guard = Some(ActivePty {
                 writer,
                 _master: pair.master,
                 child,
-                pending_prompt_id: None,
-                pending_choices: Vec::new(),
+                attempt_id,
                 stopping: false,
             });
+            *self.pending_prompt.lock().unwrap() = None;
         }
+        let _ = app.emit("mfa-clear", ());
 
         self.update_snapshot(&app, |s| {
             s.status = ConnectionStatus::Connecting;
@@ -457,12 +557,14 @@ WScript.Quit(exec.ExitCode);
             s.command_preview = Some(command_preview.clone());
             s.status_detail = None;
             s.awaiting_confirmation = false;
+            s.attempt_id = attempt_id;
         });
 
         Self::emit_log(&app, "info", format!("Запуск: {}", command_preview));
 
         // Spawn reader/pump thread
         let snapshot_ref = self.snapshot.clone();
+        let pending_prompt_ref = self.pending_prompt.clone();
         let active_ref = self.active.clone();
         let app_clone = app.clone();
         let root_clone = root.clone();
@@ -472,10 +574,12 @@ WScript.Quit(exec.ExitCode);
                 app_clone,
                 root_clone,
                 profile,
+                attempt_id,
                 vpn_password,
                 key_password,
                 reader,
                 snapshot_ref,
+                pending_prompt_ref,
                 active_ref,
                 temp_dir,
             );
@@ -493,29 +597,35 @@ WScript.Quit(exec.ExitCode);
         remember_choice: bool,
     ) -> Result<()> {
         let matched_choice = {
-            let mut guard = self.active.lock().unwrap();
-            let active = guard
+            // Lock ordering: always lock `active` before `pending_prompt`
+            let mut active_guard = self.active.lock().unwrap();
+            let active = active_guard
                 .as_mut()
                 .ok_or_else(|| anyhow!("Нет активной сессии OpenConnect"))?;
 
-            if let Some(expected) = &active.pending_prompt_id {
-                if !prompt_id.is_empty() && expected != prompt_id {
-                    return Err(anyhow!("Устаревший запрос MFA"));
-                }
-            }
-            let choices = std::mem::take(&mut active.pending_choices);
-            let matched = choices
-                .into_iter()
-                .find(|c| c.value == response.trim() || c.label.eq_ignore_ascii_case(response.trim()));
+            let mut prompt_guard = self.pending_prompt.lock().unwrap();
+            let pending = validate_mfa_submission(prompt_guard.as_ref(), prompt_id)?;
 
-            active.pending_prompt_id = None;
+            let matched = pending
+                .choices
+                .iter()
+                .find(|c| {
+                    c.value == response.trim() || c.label.eq_ignore_ascii_case(response.trim())
+                })
+                .cloned();
+
+            // Write to ConPTY before clearing pending prompt so a write error does not drop it
             active
                 .writer
                 .write_all(format!("{}\r\n", response).as_bytes())
                 .context("ошибка записи ответа в ConPTY")?;
-            let _ = active.writer.flush();
+            active.writer.flush().context("ошибка flush ConPTY")?;
+
+            *prompt_guard = None;
             matched
         };
+
+        let _ = app.emit("mfa-clear", ());
 
         // Optionally persist the selected MFA factor choice into profile.json
         if remember_choice && !response.trim().is_empty() {
@@ -576,17 +686,18 @@ WScript.Quit(exec.ExitCode);
     }
 
     pub fn disconnect(&self, app: &AppHandle, root: &Path) -> Result<()> {
-        let should_wait = {
+        let (should_wait, stopped_attempt_id) = {
             let mut guard = self.active.lock().unwrap();
+            *self.pending_prompt.lock().unwrap() = None;
             if let Some(active) = guard.as_mut() {
                 active.stopping = true;
-                active.pending_prompt_id = None;
+                let aid = active.attempt_id;
                 // Send Ctrl+C to let OpenConnect run its clean logout + vpnc-script disconnect
                 let _ = active.writer.write_all(&[0x03]);
                 let _ = active.writer.flush();
-                true
+                (true, Some(aid))
             } else {
-                false
+                (false, None)
             }
         };
 
@@ -651,6 +762,7 @@ WScript.Quit(exec.ExitCode);
             Self::emit_log(app, "info", msg);
         }
 
+        *self.pending_prompt.lock().unwrap() = None;
         let _ = app.emit("mfa-clear", ());
 
         // Ensure UI never remains stuck in Disconnecting
@@ -666,8 +778,31 @@ WScript.Quit(exec.ExitCode);
             });
         }
 
+        if let Some(aid) = stopped_attempt_id {
+            if let Some(wm) = app.try_state::<WindowManager>() {
+                wm.on_auth_ended(app, aid);
+            }
+        }
+
         Ok(())
     }
+}
+
+fn validate_mfa_submission<'a>(
+    pending: Option<&'a MfaPromptEvent>,
+    prompt_id: &str,
+) -> Result<&'a MfaPromptEvent> {
+    let trimmed_id = prompt_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(anyhow!("Не указан идентификатор запроса MFA"));
+    }
+    let Some(prompt) = pending else {
+        return Err(anyhow!("Нет активного запроса MFA (возможно, ответ уже отправлен)"));
+    };
+    if prompt.prompt_id != trimmed_id {
+        return Err(anyhow!("Устаревший запрос MFA"));
+    }
+    Ok(prompt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,10 +810,12 @@ fn run_pty_loop(
     app: AppHandle,
     root: PathBuf,
     profile: Profile,
+    attempt_id: u64,
     vpn_password: String,
     key_password: String,
     mut reader: Box<dyn Read + Send>,
     snapshot_ref: Arc<Mutex<ConnectionSnapshot>>,
+    pending_prompt_ref: Arc<Mutex<Option<MfaPromptEvent>>>,
     active_ref: Arc<Mutex<Option<ActivePty>>>,
     temp_dir: TempSessionDir,
 ) {
@@ -709,7 +846,6 @@ fn run_pty_loop(
     let mut was_stopping_flag = false;
     let mut pending_post_since: Option<Instant> = None;
     let mut push_wait_notified = false;
-    let mut auto_shown_from: Option<PriorWindowState> = None;
 
     let process_chunk = |bytes: &[u8],
                          detector: &mut PromptDetector,
@@ -720,7 +856,6 @@ fn run_pty_loop(
                          auto_sent_mfa_choice: &mut bool,
                          pending_post_since: &mut Option<Instant>,
                          push_wait_notified: &mut bool,
-                         auto_shown_from: &mut Option<PriorWindowState>,
                          allow_prompts: bool| {
         let decoded = decode_console_bytes(bytes);
         let clean = strip_ansi(&decoded);
@@ -772,14 +907,21 @@ fn run_pty_loop(
             if trimmed.contains("Failed to spawn script")
                 || (trimmed.starts_with("Script '") && trimmed.contains("returned error"))
             {
+                *pending_prompt_ref.lock().unwrap() = None;
+                let _ = app.emit("mfa-clear", ());
                 update_snap_direct(&app, &snapshot_ref, |s| {
                     s.status = ConnectionStatus::Error;
                     s.last_error = Some(trimmed.to_string());
                     s.status_detail = None;
                     s.awaiting_confirmation = false;
                 });
+                if let Some(wm) = app.try_state::<WindowManager>() {
+                    wm.on_auth_error(&app, attempt_id);
+                }
             } else if is_tunnel_connected_line(&line) {
                 let mut became_connected = false;
+                *pending_prompt_ref.lock().unwrap() = None;
+                let _ = app.emit("mfa-clear", ());
                 update_snap_direct(&app, &snapshot_ref, |s| {
                     if s.status != ConnectionStatus::Connected && s.status != ConnectionStatus::Error {
                         s.status = ConnectionStatus::Connected;
@@ -790,8 +932,8 @@ fn run_pty_loop(
                     }
                 });
                 if became_connected {
-                    if let Some(prior) = auto_shown_from.take() {
-                        restore_main_window_state(&app, prior);
+                    if let Some(wm) = app.try_state::<WindowManager>() {
+                        wm.on_auth_connected(&app, attempt_id);
                     }
                 }
             }
@@ -804,6 +946,7 @@ fn run_pty_loop(
                 handle_detected_prompt(
                     &app,
                     &profile,
+                    attempt_id,
                     &vpn_password,
                     &key_password,
                     auto_sent_user,
@@ -812,8 +955,8 @@ fn run_pty_loop(
                     auto_sent_mfa_choice,
                     detector,
                     &snapshot_ref,
+                    &pending_prompt_ref,
                     &active_ref,
-                    auto_shown_from,
                     prompt,
                 );
             }
@@ -859,7 +1002,6 @@ fn run_pty_loop(
                         &mut auto_sent_mfa_choice,
                         &mut pending_post_since,
                         &mut push_wait_notified,
-                        &mut auto_shown_from,
                         false,
                     ),
                     Err(_) => break,
@@ -880,7 +1022,6 @@ fn run_pty_loop(
                     &mut auto_sent_mfa_choice,
                     &mut pending_post_since,
                     &mut push_wait_notified,
-                    &mut auto_shown_from,
                     !was_stopping_flag,
                 );
             }
@@ -892,6 +1033,7 @@ fn run_pty_loop(
                         handle_detected_prompt(
                             &app,
                             &profile,
+                            attempt_id,
                             &vpn_password,
                             &key_password,
                             &mut auto_sent_user,
@@ -900,8 +1042,8 @@ fn run_pty_loop(
                             &mut auto_sent_mfa_choice,
                             &mut detector,
                             &snapshot_ref,
+                            &pending_prompt_ref,
                             &active_ref,
-                            &mut auto_shown_from,
                             prompt,
                         );
                     } else {
@@ -934,7 +1076,9 @@ fn run_pty_loop(
                                         s.awaiting_confirmation = true;
                                     }
                                 });
-                                bring_main_window_to_front(&app, &mut auto_shown_from);
+                                if let Some(wm) = app.try_state::<WindowManager>() {
+                                    wm.show_for_auth(&app, attempt_id);
+                                }
                             }
                         }
                     }
@@ -968,6 +1112,7 @@ fn run_pty_loop(
         VpnEngine::emit_log(&app, "info", l);
     }
 
+    *pending_prompt_ref.lock().unwrap() = None;
     let _ = app.emit("mfa-clear", ());
 
     if was_stopping || exit_code == Some(0) {
@@ -980,6 +1125,9 @@ fn run_pty_loop(
             s.status_detail = None;
             s.awaiting_confirmation = false;
         });
+        if let Some(wm) = app.try_state::<WindowManager>() {
+            wm.on_auth_ended(&app, attempt_id);
+        }
     } else {
         let msg = last_error_line.unwrap_or_else(|| {
             format!(
@@ -996,19 +1144,17 @@ fn run_pty_loop(
             s.status_detail = None;
             s.awaiting_confirmation = false;
         });
+        if let Some(wm) = app.try_state::<WindowManager>() {
+            wm.on_auth_error(&app, attempt_id);
+        }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PriorWindowState {
-    Hidden,
-    Minimized,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_detected_prompt(
     app: &AppHandle,
     profile: &Profile,
+    attempt_id: u64,
     vpn_password: &str,
     key_password: &str,
     auto_sent_user: &mut bool,
@@ -1017,8 +1163,8 @@ fn handle_detected_prompt(
     auto_sent_mfa_choice: &mut bool,
     detector: &mut PromptDetector,
     snapshot_ref: &Arc<Mutex<ConnectionSnapshot>>,
+    pending_prompt_ref: &Arc<Mutex<Option<MfaPromptEvent>>>,
     active_ref: &Arc<Mutex<Option<ActivePty>>>,
-    auto_shown_from: &mut Option<PriorWindowState>,
     prompt: crate::mfa_parser::DetectedPrompt,
 ) {
     // 1. Try automatic submission of saved MFA choice (once per connection attempt)
@@ -1097,14 +1243,8 @@ fn handle_detected_prompt(
         }
     }
 
-    // 3. Otherwise open interactive MFA / input modal in GUI
-    {
-        let mut guard = active_ref.lock().unwrap();
-        if let Some(active) = guard.as_mut() {
-            active.pending_prompt_id = Some(prompt.event.prompt_id.clone());
-            active.pending_choices = prompt.event.choices.clone();
-        }
-    }
+    // 3. Otherwise store authoritative pending MFA prompt and open/focus GUI
+    *pending_prompt_ref.lock().unwrap() = Some(prompt.event.clone());
 
     detector.clear_pending_after_input();
 
@@ -1121,39 +1261,9 @@ fn handle_detected_prompt(
     );
     let _ = app.emit("mfa-prompt", &prompt.event);
 
-    // Bring window to front if hidden in tray so the user never misses an MFA challenge
-    bring_main_window_to_front(app, auto_shown_from);
-}
-
-fn bring_main_window_to_front(app: &AppHandle, auto_shown_from: &mut Option<PriorWindowState>) {
-    if let Some(win) = app.get_webview_window("main") {
-        if auto_shown_from.is_none() {
-            let visible = win.is_visible().unwrap_or(true);
-            let minimized = win.is_minimized().unwrap_or(false);
-            if !visible {
-                *auto_shown_from = Some(PriorWindowState::Hidden);
-            } else if minimized {
-                *auto_shown_from = Some(PriorWindowState::Minimized);
-            }
-        }
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_always_on_top(true);
-        let _ = win.set_focus();
-        let _ = win.set_always_on_top(false);
-    }
-}
-
-fn restore_main_window_state(app: &AppHandle, prior: PriorWindowState) {
-    if let Some(win) = app.get_webview_window("main") {
-        match prior {
-            PriorWindowState::Hidden => {
-                let _ = win.hide();
-            }
-            PriorWindowState::Minimized => {
-                let _ = win.minimize();
-            }
-        }
+    // Bring window to front (or recreate if unloaded in tray) so the user never misses an MFA challenge
+    if let Some(wm) = app.try_state::<WindowManager>() {
+        wm.show_for_auth(app, attempt_id);
     }
 }
 
@@ -1251,5 +1361,59 @@ fn quote_if_needed(s: &str) -> String {
         format!("\"{}\"", s)
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_buffer_preserves_monotonic_seq_after_clear_and_caps_size() {
+        let mut buf = LogBuffer::new();
+        let (initial_seq, initial_logs) = buf.snapshot();
+        assert_eq!(initial_seq, 3);
+        assert_eq!(initial_logs.len(), 3);
+
+        let cleared_seq = buf.clear();
+        assert_eq!(cleared_seq, 3);
+        let (seq_after_clear, logs_after_clear) = buf.snapshot();
+        assert_eq!(seq_after_clear, 3);
+        assert!(logs_after_clear.is_empty());
+
+        let next = buf.push("12:00:00", "info", "after clear".to_string());
+        assert_eq!(next.seq, 4);
+
+        for i in 0..700 {
+            buf.push("12:00:01", "info", format!("line {}", i));
+        }
+        let (final_seq, final_logs) = buf.snapshot();
+        assert_eq!(final_seq, 704);
+        assert_eq!(final_logs.len(), MAX_LOG_RING);
+        assert_eq!(final_logs.first().unwrap().seq, 105);
+        assert_eq!(final_logs.last().unwrap().seq, 704);
+    }
+
+    #[test]
+    fn mfa_submission_validates_prompt_id_strictly() {
+        let sample = MfaPromptEvent {
+            prompt_id: "prompt-123".to_string(),
+            prompt_label: "Response:".to_string(),
+            context_lines: vec![],
+            choices: vec![],
+            is_secret: false,
+            allow_empty_enter: true,
+        };
+
+        assert!(validate_mfa_submission(Some(&sample), "").is_err());
+        assert!(validate_mfa_submission(Some(&sample), "   ").is_err());
+        assert!(validate_mfa_submission(None, "prompt-123").is_err());
+        assert!(validate_mfa_submission(Some(&sample), "other-id").is_err());
+        assert_eq!(
+            validate_mfa_submission(Some(&sample), "prompt-123")
+                .unwrap()
+                .prompt_id,
+            "prompt-123"
+        );
     }
 }

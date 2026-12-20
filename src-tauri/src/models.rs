@@ -13,6 +13,12 @@ pub struct GlobalConfig {
     pub auto_connect_on_start: bool,
     #[serde(default)]
     pub verbose_logging: bool,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_app_version: Option<String>,
+    #[serde(default)]
+    pub skipped_cli_version: Option<String>,
 }
 
 impl Default for GlobalConfig {
@@ -23,6 +29,9 @@ impl Default for GlobalConfig {
             minimize_to_tray_on_close: true,
             auto_connect_on_start: false,
             verbose_logging: false,
+            check_updates: true,
+            skipped_app_version: None,
+            skipped_cli_version: None,
         }
     }
 }
@@ -178,6 +187,8 @@ pub struct ConnectionSnapshot {
     pub status_detail: Option<String>,
     #[serde(default)]
     pub awaiting_confirmation: bool,
+    #[serde(default)]
+    pub attempt_id: u64,
 }
 
 impl Default for ConnectionSnapshot {
@@ -191,6 +202,7 @@ impl Default for ConnectionSnapshot {
             command_preview: None,
             status_detail: None,
             awaiting_confirmation: false,
+            attempt_id: 0,
         }
     }
 }
@@ -216,9 +228,20 @@ pub struct MfaPromptEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEvent {
+    #[serde(default)]
+    pub seq: u64,
     pub timestamp: String,
     pub level: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSnapshot {
+    pub last_log_seq: u64,
+    pub connection: ConnectionSnapshot,
+    pub pending_prompt: Option<MfaPromptEvent>,
+    pub logs: Vec<LogEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,4 +251,36 @@ pub struct OpenConnectCheckResult {
     pub exists: bool,
     pub version_line: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub skipped: bool,
+    pub release_url: String,
+    pub release_name: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliUpdateInfo {
+    pub installed: bool,
+    pub current_version: Option<String>,
+    pub latest_id: Option<String>,
+    pub latest_label: Option<String>,
+    pub update_available: bool,
+    pub skipped: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub app: AppUpdateInfo,
+    pub cli: CliUpdateInfo,
+    pub checked_at_ms: i64,
 }

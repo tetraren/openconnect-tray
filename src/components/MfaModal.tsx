@@ -4,11 +4,17 @@ import type { MfaPromptEvent } from "../types";
 
 interface MfaModalProps {
   prompt: MfaPromptEvent;
+  submitting?: boolean;
   onSubmit: (response: string, rememberChoice: boolean) => void;
   onCancel: () => void;
 }
 
-export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }) => {
+export const MfaModal: React.FC<MfaModalProps> = ({
+  prompt,
+  submitting = false,
+  onSubmit,
+  onCancel,
+}) => {
   const hasChoices = prompt.choices.length > 0;
 
   const [selectedChoice, setSelectedChoice] = useState<string>(
@@ -80,6 +86,7 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (hasChoices) {
       if (!selectedChoice) return;
       onSubmit(selectedChoice, rememberChoice);
@@ -116,8 +123,9 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
                         key={ch.value}
                         type="button"
                         className={`mfa-choice-btn ${isSelected ? "selected" : ""}`}
-                        onClick={() => setSelectedChoice(ch.value)}
-                        onDoubleClick={() => onSubmit(ch.value, rememberChoice)}
+                        onClick={() => !submitting && setSelectedChoice(ch.value)}
+                        onDoubleClick={() => !submitting && onSubmit(ch.value, rememberChoice)}
+                        disabled={submitting}
                       >
                         <span className={`radio-dot ${isSelected ? "checked" : ""}`} />
                         <span>{ch.label}</span>
@@ -172,9 +180,10 @@ export const MfaModal: React.FC<MfaModalProps> = ({ prompt, onSubmit, onCancel }
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={hasChoices && !selectedChoice}
+              disabled={submitting || (hasChoices && !selectedChoice)}
             >
-              <Send size={14} /> {hasChoices ? "Продолжить" : "Отправить"}
+              <Send size={14} />{" "}
+              {submitting ? "Отправка..." : hasChoices ? "Продолжить" : "Отправить"}
             </button>
           </div>
         </form>

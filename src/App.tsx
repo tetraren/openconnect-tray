@@ -6,12 +6,15 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Download,
+  ExternalLink,
   Loader2,
   Pencil,
   Plus,
   Settings,
   Shield,
   Terminal,
+  X,
 } from "lucide-react";
 import { api } from "./api";
 import { ActionWaitModal } from "./components/ActionWaitModal";
@@ -23,19 +26,15 @@ import { RoutesEditorModal } from "./components/RoutesEditorModal";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   createEmptyProfile,
+  type CliDownloadProgress,
   type ConnectionSnapshot,
   type GlobalConfig,
   type LogEvent,
   type MfaPromptEvent,
   type ProfileSummary,
   type RoutingMode,
+  type UpdateCheckResult,
 } from "./types";
-
-const INITIAL_LOGS: LogEvent[] = [
-  { timestamp: "", level: "info", message: "Ready." },
-  { timestamp: "", level: "info", message: "VPN engine: OpenConnect CLI" },
-  { timestamp: "", level: "info", message: "Waiting for connection..." },
-];
 
 function formatDuration(sinceMs: number | null, nowMs: number): string {
   if (!sinceMs) return "";
@@ -54,6 +53,7 @@ export default function App() {
     minimizeToTrayOnClose: true,
     autoConnectOnStart: false,
     verboseLogging: false,
+    checkUpdates: true,
   });
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
@@ -66,14 +66,20 @@ export default function App() {
     commandPreview: null,
     statusDetail: null,
     awaitingConfirmation: false,
+    attemptId: 0,
   });
-  const [logs, setLogs] = useState<LogEvent[]>(INITIAL_LOGS);
+  const [logs, setLogs] = useState<LogEvent[]>([]);
   const [mfaPrompt, setMfaPrompt] = useState<MfaPromptEvent | null>(null);
+  const [mfaSubmitting, setMfaSubmitting] = useState(false);
   const [waitModalDismissed, setWaitModalDismissed] = useState(false);
 
   const [showConsole, setShowConsole] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [missingCliPath, setMissingCliPath] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updatingCli, setUpdatingCli] = useState(false);
+  const [cliUpdateProgress, setCliUpdateProgress] = useState<CliDownloadProgress | null>(null);
+  const [cliUpdateError, setCliUpdateError] = useState<string | null>(null);
   const [profileModal, setProfileModal] = useState<{
     open: boolean;
     isNew: boolean;
@@ -87,6 +93,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState(Date.now());
   const [isAtBottom, setIsAtBottom] = useState(true);
   const logBoxRef = useRef<HTMLDivElement>(null);
+  const lastLogSeqRef = useRef<number>(0);
 
   const refreshData = useCallback(async (preferProfileId?: string) => {
     try {
@@ -115,6 +122,7 @@ export default function App() {
       setLogs((prev) => [
         ...prev,
         {
+          seq: 0,
           timestamp: new Date().toLocaleTimeString(),
           level: "error",
           message: `Ошибка загрузки конфигурации: ${String(e)}`,
@@ -124,55 +132,221 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    refreshData();
+    let cancelled = false;
+    let hydrating = true;
 
-    // Check whether openconnect.exe is present on startup; offer to download into cli\ if missing
-    api
-      .checkOpenconnectBinary()
-      .then((res) => {
-        if (!res.exists) {
-          setMissingCliPath(res.resolvedPath);
+    const bufferedLogs: LogEvent[] = [];
+    let bufferedClearedSeq: number | null = null;
+    let bufferedStatus: ConnectionSnapshot | null = null;
+    let bufferedMfaSet = false;
+    let bufferedMfa: MfaPromptEvent | null = null;
+    const unlisteners: Array<() => void> = [];
+
+    const init = async () => {
+      try {
+        // 1. Register all event listeners BEFORE requesting authoritative snapshot
+        const [
+          unLog,
+          unLogsCleared,
+          unStatus,
+          unMfa,
+          unMfaClear,
+          unProfilesUpdated,
+          unUpdateAvailable,
+        ] = await Promise.all([
+          listen<LogEvent>("vpn-log", (ev) => {
+            if (hydrating) {
+              bufferedLogs.push(ev.payload);
+              return;
+            }
+            if (ev.payload.seq > 0 && ev.payload.seq <= lastLogSeqRef.current) {
+              return;
+            }
+            if (ev.payload.seq > lastLogSeqRef.current) {
+              lastLogSeqRef.current = ev.payload.seq;
+            }
+            setLogs((prev) => {
+              const next = prev.length >= 600 ? prev.slice(prev.length - 599) : prev;
+              return [...next, ev.payload];
+            });
+          }),
+          listen<number>("vpn-logs-cleared", (ev) => {
+            if (hydrating) {
+              bufferedClearedSeq =
+                bufferedClearedSeq === null
+                  ? ev.payload
+                  : Math.max(bufferedClearedSeq, ev.payload);
+              return;
+            }
+            if (ev.payload > lastLogSeqRef.current) {
+              lastLogSeqRef.current = ev.payload;
+            }
+            setLogs([]);
+          }),
+          listen<ConnectionSnapshot>("vpn-status", (ev) => {
+            if (hydrating) {
+              bufferedStatus = ev.payload;
+              return;
+            }
+            setSnapshot(ev.payload);
+          }),
+          listen<MfaPromptEvent>("mfa-prompt", (ev) => {
+            if (hydrating) {
+              bufferedMfaSet = true;
+              bufferedMfa = ev.payload;
+              return;
+            }
+            setMfaPrompt(ev.payload);
+          }),
+          listen("mfa-clear", () => {
+            if (hydrating) {
+              bufferedMfaSet = true;
+              bufferedMfa = null;
+              return;
+            }
+            setMfaPrompt(null);
+          }),
+          listen<string>("profiles-updated", (ev) => {
+            refreshData(ev.payload);
+          }),
+          listen<UpdateCheckResult>("update-available", (ev) => {
+            setUpdateInfo(ev.payload);
+          }),
+        ]);
+
+        if (cancelled) {
+          unLog();
+          unLogsCleared();
+          unStatus();
+          unMfa();
+          unMfaClear();
+          unProfilesUpdated();
+          unUpdateAvailable();
+          return;
         }
-      })
-      .catch(() => {});
+        unlisteners.push(
+          unLog,
+          unLogsCleared,
+          unStatus,
+          unMfa,
+          unMfaClear,
+          unProfilesUpdated,
+          unUpdateAvailable
+        );
 
-    const unlistenLog = listen<LogEvent>("vpn-log", (ev) => {
-      setLogs((prev) => {
-        const next = prev.length > 600 ? prev.slice(prev.length - 500) : prev;
-        return [...next, ev.payload];
-      });
-    });
+        // 2. Pull authoritative state from Rust (config, profiles, snapshot, MFA, logs, update)
+        const [cfg, list, uiSnap, cachedUpdate] = await Promise.all([
+          api.getGlobalConfig(),
+          api.listProfiles(),
+          api.getUiSnapshot(),
+          api.getCachedUpdate().catch(() => null),
+        ]);
+        if (cancelled) return;
 
-    const unlistenStatus = listen<ConnectionSnapshot>("vpn-status", (ev) => {
-      setSnapshot(ev.payload);
-    });
+        setConfig(cfg);
+        setProfiles(list);
+        if (cachedUpdate) {
+          setUpdateInfo(cachedUpdate);
+        }
 
-    const unlistenMfa = listen<MfaPromptEvent>("mfa-prompt", (ev) => {
-      setMfaPrompt(ev.payload);
-    });
+        const candidate =
+          cfg.activeProfileId || list[0]?.profile.id || "";
+        if (candidate && list.some((p) => p.profile.id === candidate)) {
+          setSelectedProfileId(candidate);
+        } else if (list.length > 0) {
+          setSelectedProfileId(list[0].profile.id);
+        } else {
+          setSelectedProfileId("");
+        }
 
-    const unlistenMfaClear = listen("mfa-clear", () => {
-      setMfaPrompt(null);
-    });
+        // 3. Reconcile snapshot + any events buffered during hydration
+        const wasClearedNewer =
+          bufferedClearedSeq !== null && bufferedClearedSeq >= uiSnap.lastLogSeq;
+        let maxSeq = wasClearedNewer
+          ? bufferedClearedSeq!
+          : uiSnap.lastLogSeq;
+        const mergedLogs: LogEvent[] = wasClearedNewer ? [] : [...uiSnap.logs];
 
-    const unlistenProfilesUpdated = listen<string>("profiles-updated", (ev) => {
-      refreshData(ev.payload);
-    });
+        for (const item of bufferedLogs) {
+          if (item.seq === 0 || item.seq > maxSeq) {
+            if (item.seq > maxSeq) {
+              maxSeq = item.seq;
+            }
+            mergedLogs.push(item);
+          }
+        }
+        lastLogSeqRef.current = maxSeq;
+        setLogs(
+          mergedLogs.length > 600
+            ? mergedLogs.slice(mergedLogs.length - 600)
+            : mergedLogs
+        );
+        setSnapshot(bufferedStatus ?? uiSnap.connection);
+        setMfaPrompt(bufferedMfaSet ? bufferedMfa : uiSnap.pendingPrompt);
+      } catch (e) {
+        if (!cancelled) {
+          setLogs((prev) => [
+            ...prev,
+            {
+              seq: 0,
+              timestamp: new Date().toLocaleTimeString(),
+              level: "error",
+              message: `Ошибка инициализации интерфейса: ${String(e)}`,
+            },
+          ]);
+        }
+      } finally {
+        hydrating = false;
+        if (!cancelled) {
+          // 4. Signal Rust WindowManager that React is hydrated and ready to be shown
+          api.uiReady().catch(() => {});
+
+          // Non-blocking check whether openconnect.exe is present; offer to download into cli\ if missing
+          api
+            .checkOpenconnectBinary()
+            .then((res) => {
+              if (!cancelled && !res.exists) {
+                setMissingCliPath(res.resolvedPath);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    };
+
+    init();
 
     return () => {
-      unlistenLog.then((f) => f());
-      unlistenStatus.then((f) => f());
-      unlistenMfa.then((f) => f());
-      unlistenMfaClear.then((f) => f());
-      unlistenProfilesUpdated.then((f) => f());
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, [refreshData]);
+
+  // Prevent delayed WebView2 unload while an editor modal or CLI update is active
+  const unloadInhibited =
+    profileModal.open || routesModal.open || showSettings || updatingCli;
+
+  useEffect(() => {
+    api.setUnloadInhibited(unloadInhibited).catch(() => {});
+  }, [unloadInhibited]);
+
+  useEffect(() => {
+    if (!updatingCli) return;
+    const unlisten = listen<CliDownloadProgress>("cli-download-progress", (ev) => {
+      setCliUpdateProgress(ev.payload);
+    });
+    return () => {
+      unlisten.then((f) => f());
+    };
+  }, [updatingCli]);
 
   useEffect(() => {
     if (!snapshot.awaitingConfirmation) {
       setWaitModalDismissed(false);
     }
-  }, [snapshot.awaitingConfirmation]);
+  }, [snapshot.awaitingConfirmation, snapshot.attemptId]);
 
   useEffect(() => {
     if (snapshot.status !== "connected") return;
@@ -247,6 +421,7 @@ export default function App() {
       setLogs((prev) => [
         ...prev,
         {
+          seq: 0,
           timestamp: new Date().toLocaleTimeString(),
           level: "error",
           message: `Ошибка сохранения маршрутизации: ${String(e)}`,
@@ -267,6 +442,7 @@ export default function App() {
         setLogs((prev) => [
           ...prev,
           {
+            seq: 0,
             timestamp: new Date().toLocaleTimeString(),
             level: "error",
             message: `Ошибка отключения: ${String(e)}`,
@@ -287,6 +463,7 @@ export default function App() {
       setLogs((prev) => [
         ...prev,
         {
+          seq: 0,
           timestamp: new Date().toLocaleTimeString(),
           level: "error",
           message: String(e),
@@ -296,20 +473,32 @@ export default function App() {
   };
 
   const handleSubmitMfa = async (response: string, rememberChoice: boolean) => {
-    if (!mfaPrompt) return;
+    if (!mfaPrompt || mfaSubmitting) return;
     const pid = mfaPrompt.promptId;
-    setMfaPrompt(null);
+    setMfaSubmitting(true);
     try {
       await api.submitMfa(pid, response, rememberChoice);
+      setMfaPrompt(null);
     } catch (e) {
       setLogs((prev) => [
         ...prev,
         {
+          seq: 0,
           timestamp: new Date().toLocaleTimeString(),
           level: "error",
           message: `Ошибка отправки MFA: ${String(e)}`,
         },
       ]);
+      // Re-sync with authoritative Rust state so stale or active prompts remain accurate
+      api
+        .getUiSnapshot()
+        .then((ui) => {
+          setSnapshot(ui.connection);
+          setMfaPrompt(ui.pendingPrompt);
+        })
+        .catch(() => {});
+    } finally {
+      setMfaSubmitting(false);
     }
   };
 
@@ -331,6 +520,54 @@ export default function App() {
       setIsAtBottom(true);
     }
   };
+
+  const handleUpdateCliFromBanner = async () => {
+    if (updatingCli) return;
+    setUpdatingCli(true);
+    setCliUpdateError(null);
+    setCliUpdateProgress({
+      stage: "disconnecting",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+      message: "Подготовка к обновлению OpenConnect CLI...",
+    });
+    try {
+      await api.updateOpenconnectCli();
+      const updated = await api.getCachedUpdate().catch(() => null);
+      if (updated) {
+        setUpdateInfo(updated);
+      }
+    } catch (e) {
+      setCliUpdateError(String(e));
+    } finally {
+      setUpdatingCli(false);
+    }
+  };
+
+  const handleSkipUpdate = async (target: "app" | "cli", versionId: string) => {
+    try {
+      const updated = await api.skipUpdate(target, versionId);
+      if (updated) {
+        setUpdateInfo(updated);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const showAppUpdateBanner = Boolean(
+    updateInfo?.app.updateAvailable &&
+      !updateInfo.app.skipped &&
+      updateInfo.app.latestVersion
+  );
+  const showCliUpdateBanner = Boolean(
+    (updateInfo?.cli.updateAvailable &&
+      !updateInfo.cli.skipped &&
+      updateInfo.cli.latestId) ||
+      updatingCli ||
+      cliUpdateError
+  );
 
   const shieldColor =
     snapshot.status === "connected"
@@ -391,6 +628,117 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {/* Update Available Banner */}
+      {(showAppUpdateBanner || showCliUpdateBanner) && (
+        <div className="update-banner">
+          {showAppUpdateBanner && updateInfo?.app.latestVersion && (
+            <div className="update-banner-row">
+              <div className="update-banner-main">
+                <Download size={15} color="#4ade80" style={{ flexShrink: 0 }} />
+                <span>
+                  OpenConnect Tray <strong>v{updateInfo.app.latestVersion}</strong>
+                </span>
+              </div>
+              <div className="update-banner-actions">
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => api.openExternalUrl(updateInfo.app.releaseUrl).catch(() => {})}
+                >
+                  <ExternalLink size={12} /> Скачать
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleSkipUpdate("app", updateInfo.app.latestVersion!)}
+                  title="Не предлагать обновление на эту версию при запуске"
+                >
+                  Не обновлять
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showCliUpdateBanner && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="update-banner-row">
+                <div className="update-banner-main">
+                  <Download size={15} color="#4ade80" style={{ flexShrink: 0 }} />
+                  <span>
+                    OpenConnect CLI{" "}
+                    <strong>{updateInfo?.cli.latestLabel || "новая сборка"}</strong>
+                  </span>
+                </div>
+                <div className="update-banner-actions">
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={updatingCli}
+                    onClick={handleUpdateCliFromBanner}
+                  >
+                    {updatingCli ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <Download size={12} />
+                    )}
+                    <span>{updatingCli ? "Обновление..." : "Обновить"}</span>
+                  </button>
+                  {!updatingCli && updateInfo?.cli.latestId && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setCliUpdateError(null);
+                        handleSkipUpdate("cli", updateInfo.cli.latestId!);
+                      }}
+                      title="Не предлагать обновление на эту версию CLI при запуске"
+                    >
+                      Не обновлять
+                    </button>
+                  )}
+                  {!updatingCli && !updateInfo?.cli.latestId && cliUpdateError && (
+                    <button
+                      className="icon-btn"
+                      style={{ padding: 4 }}
+                      onClick={() => setCliUpdateError(null)}
+                      title="Скрыть"
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {updatingCli && cliUpdateProgress && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div className="inline-row" style={{ justifyContent: "space-between", fontSize: 11.5 }}>
+                    <span style={{ color: "var(--text-muted)" }}>{cliUpdateProgress.message}</span>
+                    {cliUpdateProgress.percent !== null && (
+                      <span style={{ color: "#4ade80", fontWeight: 500 }}>
+                        {cliUpdateProgress.percent}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width:
+                          cliUpdateProgress.percent !== null
+                            ? `${cliUpdateProgress.percent}%`
+                            : "40%",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cliUpdateError && !updatingCli && (
+                <div style={{ color: "#fca5a5", fontSize: 11.5 }}>
+                  Ошибка обновления CLI: {cliUpdateError}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Profile Selector */}
       <div>
@@ -638,7 +986,7 @@ export default function App() {
             commandPreview={snapshot.commandPreview}
             canSendInput={isBusy}
             onSendInput={(txt) => api.sendConsoleInput(txt).catch(() => {})}
-            onClearLogs={() => setLogs(INITIAL_LOGS)}
+            onClearLogs={() => api.clearLogs().catch(() => {})}
           />
         )}
 
@@ -648,7 +996,10 @@ export default function App() {
           onScroll={handleLogScroll}
         >
           {logs.map((entry, idx) => (
-            <div key={idx} className={`log-line log-${entry.level}`}>
+            <div
+              key={entry.seq > 0 ? entry.seq : `local-${idx}`}
+              className={`log-line log-${entry.level}`}
+            >
               {entry.timestamp && (
                 <span className="log-time">{entry.timestamp}</span>
               )}
@@ -722,6 +1073,7 @@ export default function App() {
       {mfaPrompt && (
         <MfaModal
           prompt={mfaPrompt}
+          submitting={mfaSubmitting}
           onSubmit={handleSubmitMfa}
           onCancel={handleCancelMfa}
         />

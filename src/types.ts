@@ -14,6 +14,9 @@ export interface GlobalConfig {
   minimizeToTrayOnClose: boolean;
   autoConnectOnStart: boolean;
   verboseLogging: boolean;
+  checkUpdates: boolean;
+  skippedAppVersion?: string | null;
+  skippedCliVersion?: string | null;
 }
 
 export interface Profile {
@@ -89,6 +92,7 @@ export interface ConnectionSnapshot {
   commandPreview: string | null;
   statusDetail: string | null;
   awaitingConfirmation: boolean;
+  attemptId: number;
 }
 
 export interface MfaChoice {
@@ -106,9 +110,17 @@ export interface MfaPromptEvent {
 }
 
 export interface LogEvent {
+  seq: number;
   timestamp: string;
   level: "info" | "warn" | "error" | "success" | string;
   message: string;
+}
+
+export interface UiSnapshot {
+  lastLogSeq: number;
+  connection: ConnectionSnapshot;
+  pendingPrompt: MfaPromptEvent | null;
+  logs: LogEvent[];
 }
 
 export interface OpenConnectCheckResult {
@@ -116,6 +128,32 @@ export interface OpenConnectCheckResult {
   exists: boolean;
   versionLine: string | null;
   error: string | null;
+}
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  skipped: boolean;
+  releaseUrl: string;
+  releaseName: string | null;
+  error: string | null;
+}
+
+export interface CliUpdateInfo {
+  installed: boolean;
+  currentVersion: string | null;
+  latestId: string | null;
+  latestLabel: string | null;
+  updateAvailable: boolean;
+  skipped: boolean;
+  error: string | null;
+}
+
+export interface UpdateCheckResult {
+  app: AppUpdateInfo;
+  cli: CliUpdateInfo;
+  checkedAtMs: number;
 }
 
 export interface CliDownloadProgress {

@@ -8,6 +8,8 @@ import type {
   Profile,
   ProfileSummary,
   RoutingMode,
+  UiSnapshot,
+  UpdateCheckResult,
 } from "./types";
 
 export const api = {
@@ -21,6 +23,8 @@ export const api = {
     }),
   downloadOpenconnectCli: () =>
     invoke<OpenConnectCheckResult>("download_openconnect_cli"),
+  updateOpenconnectCli: () =>
+    invoke<OpenConnectCheckResult>("update_openconnect_cli"),
 
   listProfiles: () => invoke<ProfileSummary[]>("list_profiles"),
   saveProfile: (params: {
@@ -61,6 +65,17 @@ export const api = {
 
   getConnectionSnapshot: () =>
     invoke<ConnectionSnapshot>("get_connection_snapshot"),
+  getUiSnapshot: () => invoke<UiSnapshot>("get_ui_snapshot"),
+  clearLogs: () => invoke<number>("clear_logs"),
+  uiReady: () => invoke<void>("ui_ready"),
+  setUnloadInhibited: (inhibited: boolean) =>
+    invoke<void>("set_unload_inhibited", { inhibited }),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  getCachedUpdate: () => invoke<UpdateCheckResult | null>("get_cached_update"),
+  skipUpdate: (target: "app" | "cli", versionId: string) =>
+    invoke<UpdateCheckResult | null>("skip_update", { target, versionId }),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   connectVpn: (profileId: string) => invoke<void>("connect_vpn", { profileId }),
   disconnectVpn: () => invoke<void>("disconnect_vpn"),
   submitMfa: (promptId: string, response: string, rememberChoice = false) =>

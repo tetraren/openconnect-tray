@@ -8,16 +8,20 @@ pub mod nrpt;
 pub mod routes;
 pub mod storage;
 pub mod tray;
+pub mod updater;
 pub mod vpnc_script;
+pub mod window_manager;
 
 use crate::credman::SecretKind;
 use crate::engine::VpnEngine;
 use crate::models::{
     ConnectionSnapshot, FetchedCertChain, GlobalConfig, OpenConnectCheckResult, Profile,
-    ProfileSecretStatus, ProfileSummary, RoutingMode,
+    ProfileSecretStatus, ProfileSummary, RoutingMode, UiSnapshot, UpdateCheckResult,
 };
+use crate::updater::UpdateState;
+use crate::window_manager::{WindowManager, MAIN_WINDOW_LABEL};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use uuid::Uuid;
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -58,8 +62,17 @@ fn get_global_config() -> Result<GlobalConfig, String> {
 }
 
 #[tauri::command]
-fn save_global_config(config: GlobalConfig) -> Result<GlobalConfig, String> {
+fn save_global_config(mut config: GlobalConfig) -> Result<GlobalConfig, String> {
     let root = storage::portable_root().map_err(err_str)?;
+    // Preserve persisted skipped-update markers managed by updater commands
+    if let Ok(existing) = storage::load_config(&root) {
+        if config.skipped_app_version.is_none() {
+            config.skipped_app_version = existing.skipped_app_version;
+        }
+        if config.skipped_cli_version.is_none() {
+            config.skipped_cli_version = existing.skipped_cli_version;
+        }
+    }
     storage::save_config(&root, &config).map_err(err_str)?;
     Ok(config)
 }
@@ -77,9 +90,25 @@ fn check_openconnect_binary(
 async fn download_openconnect_cli(app: AppHandle) -> Result<OpenConnectCheckResult, String> {
     let root = storage::portable_root().map_err(err_str)?;
     let engine = app.state::<VpnEngine>();
-    cli_downloader::download_and_install_cli(&app, &root, &engine)
+    let res = cli_downloader::download_and_install_cli(&app, &root, &engine)
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    app.state::<UpdateState>()
+        .mark_cli_updated(&app, &root, res.version_line.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn update_openconnect_cli(app: AppHandle) -> Result<OpenConnectCheckResult, String> {
+    let root = storage::portable_root().map_err(err_str)?;
+    let engine = app.state::<VpnEngine>();
+    let updates = app.state::<UpdateState>();
+    let preferred = updates.get_latest_cli_artifact();
+    let res = cli_downloader::update_installed_cli(&app, &root, &engine, preferred)
+        .await
+        .map_err(err_str)?;
+    updates.mark_cli_updated(&app, &root, res.version_line.clone());
+    Ok(res)
 }
 
 #[tauri::command]
@@ -231,6 +260,63 @@ fn get_connection_snapshot(engine: State<'_, VpnEngine>) -> ConnectionSnapshot {
 }
 
 #[tauri::command]
+fn get_ui_snapshot(engine: State<'_, VpnEngine>) -> UiSnapshot {
+    engine.ui_snapshot()
+}
+
+#[tauri::command]
+fn clear_logs(app: AppHandle, engine: State<'_, VpnEngine>) -> u64 {
+    engine.clear_logs(&app)
+}
+
+#[tauri::command]
+fn ui_ready(app: AppHandle, wm: State<'_, WindowManager>) {
+    wm.on_ui_ready(&app);
+}
+
+#[tauri::command]
+fn set_unload_inhibited(app: AppHandle, wm: State<'_, WindowManager>, inhibited: bool) {
+    wm.set_unload_inhibited(&app, inhibited);
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    UpdateState::current_version()
+}
+
+#[tauri::command]
+fn get_cached_update(updates: State<'_, UpdateState>) -> Result<Option<UpdateCheckResult>, String> {
+    let root = storage::portable_root().map_err(err_str)?;
+    Ok(updates.get_cached(&root))
+}
+
+#[tauri::command]
+fn skip_update(
+    app: AppHandle,
+    updates: State<'_, UpdateState>,
+    target: String,
+    version_id: String,
+) -> Result<Option<UpdateCheckResult>, String> {
+    let root = storage::portable_root().map_err(err_str)?;
+    updates
+        .skip_update(&app, &root, &target, &version_id)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let root = storage::portable_root().map_err(err_str)?;
+    let engine = app.state::<VpnEngine>();
+    let state = app.state::<UpdateState>();
+    Ok(updater::check_all_updates(Some(&app), &root, &engine, &state, true).await)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_release_url(&url).map_err(err_str)
+}
+
+#[tauri::command]
 fn connect_vpn(
     app: AppHandle,
     engine: State<'_, VpnEngine>,
@@ -284,13 +370,39 @@ fn force_cleanup_network(app: AppHandle) -> Result<Vec<String>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(VpnEngine::new())
+        .manage(WindowManager::new())
+        .manage(UpdateState::new())
         .setup(|app| {
             let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
             let _ = storage::ensure_layout(&root);
             VpnEngine::init_log_file(&root);
+
+            if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                app.state::<WindowManager>().record_geometry(&main_win);
+            }
+
+            // One-shot startup update check for both openconnect-tray and openconnect-cli
+            let startup_cfg = storage::load_config(&root).unwrap_or_default();
+            if startup_cfg.check_updates {
+                let handle = app.handle().clone();
+                let root_clone = root.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let engine = handle.state::<VpnEngine>();
+                    let state = handle.state::<UpdateState>();
+                    let _ = updater::check_all_updates(
+                        Some(&handle),
+                        &root_clone,
+                        &engine,
+                        &state,
+                        false,
+                    )
+                    .await;
+                });
+            }
 
             // Self-healing rollback if a previous VPN session terminated abnormally
             let recovered = vpnc_script::rollback_active_session(&root);
@@ -311,29 +423,45 @@ pub fn run() {
             tray::setup_tray(app.handle())?;
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
-                let cfg = storage::load_config(&root).unwrap_or_default();
-                if cfg.minimize_to_tray_on_close {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else {
-                    let app = window.app_handle();
-                    let engine = app.state::<VpnEngine>();
-                    let _ = engine.disconnect(app, &root);
-                }
+        .on_window_event(|window, event| {
+            if window.label() != MAIN_WINDOW_LABEL {
+                return;
             }
-            WindowEvent::Resized(_) => {
-                if window.is_minimized().unwrap_or(false) && window.is_visible().unwrap_or(true) {
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
                     let cfg = storage::load_config(&root).unwrap_or_default();
                     if cfg.minimize_to_tray_on_close {
-                        let _ = window.hide();
+                        api.prevent_close();
+                        app.state::<WindowManager>().hide_to_tray(app);
+                    } else {
+                        app.state::<WindowManager>().begin_shutdown();
+                        let engine = app.state::<VpnEngine>();
+                        let _ = engine.disconnect(app, &root);
                     }
                 }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
+                        let cfg = storage::load_config(&root).unwrap_or_default();
+                        if cfg.minimize_to_tray_on_close {
+                            app.state::<WindowManager>().hide_to_tray(app);
+                        }
+                    } else if let Some(wv) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                        app.state::<WindowManager>().record_geometry(&wv);
+                    }
+                }
+                WindowEvent::Moved(_) => {
+                    if let Some(wv) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                        app.state::<WindowManager>().record_geometry(&wv);
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    app.state::<WindowManager>().on_window_destroyed(app);
+                }
+                _ => {}
             }
-            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_portable_root,
@@ -341,6 +469,7 @@ pub fn run() {
             save_global_config,
             check_openconnect_binary,
             download_openconnect_cli,
+            update_openconnect_cli,
             list_profiles,
             save_profile,
             update_profile_routing_quick,
@@ -353,12 +482,36 @@ pub fn run() {
             get_profile_dns_domains,
             save_profile_dns_domains,
             get_connection_snapshot,
+            get_ui_snapshot,
+            clear_logs,
+            ui_ready,
+            set_unload_inhibited,
+            get_app_version,
+            get_cached_update,
+            skip_update,
+            check_for_updates,
+            open_external_url,
             connect_vpn,
             disconnect_vpn,
             submit_mfa,
             send_console_input,
             force_cleanup_network,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() {
+                let wm = app_handle.state::<WindowManager>();
+                if !wm.is_shutting_down() {
+                    let root = storage::portable_root().unwrap_or_else(|_| PathBuf::from("."));
+                    let cfg = storage::load_config(&root).unwrap_or_default();
+                    if cfg.minimize_to_tray_on_close {
+                        api.prevent_exit();
+                    }
+                }
+            }
+        }
+    });
 }
